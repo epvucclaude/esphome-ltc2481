@@ -1,0 +1,253 @@
+# Two LTC2481 differential delta-sigma ADCs on one I2C bus, fully exposed to
+# Home Assistant. See components/ltc2481/ for the driver.
+#
+# ----- THINGS YOU MUST SET FOR YOUR HARDWARE -----
+#   * i2c sda/scl pins below
+#   * the two ADC addresses (set by each chip's CA0/CA1 strapping; must differ)
+#
+# LTC2481 7-bit address vs strapping (CA1, CA0/f0):
+#   LOW/HIGH=0x14  LOW/FLOAT=0x15  FLOAT/HIGH=0x17
+#   FLOAT/FLOAT=0x24  HIGH/HIGH=0x26  HIGH/FLOAT=0x27
+# NOTE: leave CA0/f0 as a static strap (do NOT drive it with a clock) so the
+#       chip uses its internal oscillator.
+
+substitutions:
+  name: dual-ltc2481
+  # Default shared sample interval, seconds. Runtime-adjustable (number below).
+  default_sample_interval: "5"
+
+esphome:
+  name: ${name}
+
+esp32:
+  board: heltec_wifi_lora_32   # original (V1) Heltec WiFi LoRa 32
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      CONFIG_XTAL_FREQ_26: 'y'
+
+logger:
+api:
+  encryption:
+    key: !secret dual-ltc2481-api-key
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+web_server:
+  port: 80
+  local: True
+  auth:
+    username: !secret web_server_username
+    password: !secret web_server_password
+
+external_components:
+  - source:
+      type: local
+      path: components
+
+i2c:
+  sda: GPIO4           # Heltec V1: shared with onboard SSD1306 OLED
+  scl: GPIO15          # Heltec V1: shared with onboard SSD1306 OLED
+  scan: true           # log shows the 7-bit addresses found (expect 0x24, 0x26, 0x3C)
+  frequency: 100kHz
+
+# ---------------------------------------------------------------------------
+# The two ADCs. Each entry is the "voltage" sensor; the nested `temperature:`
+# is a second sensor that updates only while that ADC's source = temperature.
+# gain / source / samples here are just initial values (matched to the control
+# entities further down).
+# ---------------------------------------------------------------------------
+sensor:
+  - platform: ltc2481
+    id: adc1
+    address: 0x24        # 7-bit; == 0x48 in 8-bit/shifted form
+    name: "ADC1 voltage"
+    vref: 2.5
+    gain: 1
+    source: external
+    samples: 1
+    # temperature_slope: 0.00140   # optional per-chip calibration, V/degC
+    temperature:
+      id: adc1_temp
+      name: "ADC1 temperature"
+
+  - platform: ltc2481
+    id: adc2
+    address: 0x26        # 7-bit; == 0x4C in 8-bit/shifted form
+    name: "ADC2 voltage"
+    vref: 2.5
+    gain: 1
+    source: external
+    samples: 1
+    temperature:
+      id: adc2_temp
+      name: "ADC2 temperature"
+
+# ---------------------------------------------------------------------------
+# Shared sample rate (both ADCs together), 1..3600 s, runtime-adjustable.
+# ---------------------------------------------------------------------------
+number:
+  - platform: template
+    name: "ADC sample interval"
+    id: adc_interval
+    icon: mdi:timer-outline
+    unit_of_measurement: s
+    min_value: 1
+    max_value: 3600
+    step: 1
+    initial_value: ${default_sample_interval}
+    restore_value: true
+    optimistic: true
+    mode: box
+
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          static uint32_t last = 0;
+          uint32_t now = millis();
+          uint32_t period = (uint32_t) id(adc_interval).state * 1000u;
+          if (period < 1000u) period = 1000u;
+          if (now - last >= period) {
+            last = now;
+            id(adc1).start_measurement();
+            id(adc2).start_measurement();
+          }
+
+  # Stall-watchdog: if BOTH ADCs have gone silent for far longer than the
+  # configured sample period, the I2C bus is likely hung (e.g. a slave latched
+  # SDA low). Runtime bus recovery only happens at boot, so reboot to re-run it.
+  # The limit scales with the sample interval (3x interval + 30s margin) so a
+  # slow configured rate never trips it. One bad chip alone won't reboot (that
+  # wouldn't help and would lose the still-working channel) -- both must be stale.
+  - interval: 30s
+    then:
+      - if:
+          condition:
+            lambda: |-
+              uint32_t limit = (uint32_t) id(adc_interval).state * 1000u * 3u + 30000u;
+              return id(adc1).ms_since_ok() > limit && id(adc2).ms_since_ok() > limit;
+          then:
+            - logger.log:
+                level: WARN
+                format: "I2C stall-watchdog: no ADC reads from either channel in %u ms - rebooting"
+                args: ["id(adc1).ms_since_ok()"]
+            - lambda: "App.safe_reboot();"
+
+# ---------------------------------------------------------------------------
+# Per-ADC runtime controls: gain, input source, 4x averaging.
+# ---------------------------------------------------------------------------
+select:
+  - platform: template
+    name: "ADC1 gain"
+    id: adc1_gain
+    optimistic: true
+    restore_value: true
+    options: ["1", "4", "8", "16", "32", "64", "128", "256"]
+    initial_option: "1"
+    set_action:
+      - lambda: "id(adc1).set_gain(atoi(x.c_str()));"
+  - platform: template
+    name: "ADC1 source"
+    id: adc1_source
+    optimistic: true
+    restore_value: true
+    options: ["External", "Temperature"]
+    initial_option: "External"
+    set_action:
+      - lambda: 'id(adc1).set_use_temperature(x == "Temperature");'
+
+  - platform: template
+    name: "ADC2 gain"
+    id: adc2_gain
+    optimistic: true
+    restore_value: true
+    options: ["1", "4", "8", "16", "32", "64", "128", "256"]
+    initial_option: "1"
+    set_action:
+      - lambda: "id(adc2).set_gain(atoi(x.c_str()));"
+  - platform: template
+    name: "ADC2 source"
+    id: adc2_source
+    optimistic: true
+    restore_value: true
+    options: ["External", "Temperature"]
+    initial_option: "External"
+    set_action:
+      - lambda: 'id(adc2).set_use_temperature(x == "Temperature");'
+
+switch:
+  - platform: template
+    name: "ADC1 4-sample average"
+    id: adc1_avg
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    turn_on_action:
+      - lambda: "id(adc1).set_samples(4);"
+    turn_off_action:
+      - lambda: "id(adc1).set_samples(1);"
+  - platform: template
+    name: "ADC2 4-sample average"
+    id: adc2_avg
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    turn_on_action:
+      - lambda: "id(adc2).set_samples(4);"
+    turn_off_action:
+      - lambda: "id(adc2).set_samples(1);"
+
+# ---------------------------------------------------------------------------
+# Onboard SSD1306 OLED (Heltec V1): show each channel's most recent reading.
+# Units follow each channel's source (V for external, C for temperature).
+# Fonts are fetched from Google Fonts at compile time (needs internet once).
+# ---------------------------------------------------------------------------
+font:
+  - file: "gfonts://Roboto"
+    id: font_title
+    size: 14
+  - file: "gfonts://Roboto"
+    id: font_val
+    size: 16
+
+display:
+  - platform: ssd1306_i2c
+    model: "SSD1306 128x64"
+    address: 0x3C
+    reset_pin: GPIO16
+    id: oled
+    update_interval: 1s
+    lambda: |-
+      it.printf(64, 0, id(font_title), TextAlign::TOP_CENTER, "LTC2481 x2");
+
+      // ---- Channel 1 ----
+      it.printf(0, 24, id(font_val), TextAlign::TOP_LEFT, "CH1");
+      if (id(adc1_source).current_option() == "Temperature") {
+        if (isnan(id(adc1_temp).state))
+          it.printf(128, 24, id(font_val), TextAlign::TOP_RIGHT, "--- C");
+        else
+          it.printf(128, 24, id(font_val), TextAlign::TOP_RIGHT, "%.2f C", id(adc1_temp).state);
+      } else {
+        if (isnan(id(adc1).state))
+          it.printf(128, 24, id(font_val), TextAlign::TOP_RIGHT, "--- V");
+        else
+          it.printf(128, 24, id(font_val), TextAlign::TOP_RIGHT, "%.5f V", id(adc1).state);
+      }
+
+      // ---- Channel 2 ----
+      it.printf(0, 44, id(font_val), TextAlign::TOP_LEFT, "CH2");
+      if (id(adc2_source).current_option() == "Temperature") {
+        if (isnan(id(adc2_temp).state))
+          it.printf(128, 44, id(font_val), TextAlign::TOP_RIGHT, "--- C");
+        else
+          it.printf(128, 44, id(font_val), TextAlign::TOP_RIGHT, "%.2f C", id(adc2_temp).state);
+      } else {
+        if (isnan(id(adc2).state))
+          it.printf(128, 44, id(font_val), TextAlign::TOP_RIGHT, "--- V");
+        else
+          it.printf(128, 44, id(font_val), TextAlign::TOP_RIGHT, "%.5f V", id(adc2).state);
+      }
